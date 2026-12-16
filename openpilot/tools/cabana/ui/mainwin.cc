@@ -931,7 +931,10 @@ void MainWindow::drawLayoutMenu() {
 void MainWindow::loadLayout(const std::string &file) {
   if (!charts_widget_) return;
   std::string message;
-  if (!charts_widget_->loadLayout(file, &message)) {
+  std::error_code ec;
+  const auto preset = builtinLayoutPath(std::filesystem::path(file).stem().string());
+  const bool bundled = std::filesystem::equivalent(file, preset, ec);
+  if (!charts_widget_->loadLayout(file, &message, bundled)) {
     MessageBox::warning("Load Layout", message);
     return;
   }

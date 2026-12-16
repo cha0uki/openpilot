@@ -3,6 +3,8 @@
 #include <cstdlib>
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstring>
 #include <initializer_list>
 #include <limits>
@@ -119,6 +121,120 @@ std::vector<LogSeries> LogSeriesStore::extract(const std::vector<Event> &events,
   return out;
 }
 
+namespace {
+// Only the built-in presets have native implementations. Never evaluate layout code.
+enum class Op { Distance, Lateral, ActiveLateral, Mph, Kmh, Lag, Zero, Curvature, Yaw, RateLimited, Accel };
+
+struct Formula {
+  Op op;
+  std::vector<std::string> inputs;
+};
+
+const Formula *formulaFor(const std::string &name) {
+  static const std::unordered_map<std::string, Formula> formulas = {
+    {"haversine distance [m]", {Op::Distance,
+      {"/gpsLocationExternal/latitude", "/gpsLocationExternal/longitude", "/liveLocationKalmanDEPRECATED/positionGeodetic/value/0", "/liveLocationKalmanDEPRECATED/positionGeodetic/value/1"}}},
+    {"Actual lateral accel (roll compensated)", {Op::Lateral,
+      {"/controlsState/curvature", "/carState/vEgo", "/vehicleParameters/roll"}}},
+    {"Desired lateral accel (roll compensated)", {Op::Lateral,
+      {"/controlsState/desiredCurvature", "/carState/vEgo", "/vehicleParameters/roll"}}},
+    {"roll compensated lateral acceleration", {Op::ActiveLateral,
+      {"/controlsState/curvature", "/carState/vEgo", "/vehicleParameters/roll", "/carState/steeringPressed", "/carControl/latActive"}}},
+    {"carState.vEgo mph", {Op::Mph,
+      {"/carState/vEgo"}}},
+    {"carState.vEgo kmh", {Op::Kmh,
+      {"/carState/vEgo"}}},
+    {"opendbc default steering lag", {Op::Lag,
+      {"/carParams/steerActuatorDelay"}}},
+    {"Zero", {Op::Zero,
+      {"/carState/canValid"}}},
+    {"engaged curvature plan", {Op::Curvature,
+      {"/modelV2/action/desiredCurvature", "/carState/steeringPressed", "/carControl/enabled"}}},
+    {"engaged curvature vehicle model", {Op::Curvature,
+      {"/controlsState/curvature", "/carState/steeringPressed", "/carControl/enabled"}}},
+    {"engaged curvature yaw", {Op::Yaw,
+      {"/carControl/angularVelocity/2", "/carState/steeringPressed", "/carControl/enabled", "/carState/vEgo"}}},
+    {"steering rate limited", {Op::RateLimited,
+      {"/carControl/actuators/torque", "/carOutput/actuatorsOutput/torque", "/carControl/actuators/steeringAngleDeg", "/carOutput/actuatorsOutput/steeringAngleDeg"}}},
+    {"engaged_accel_plan", {Op::Accel,
+      {"/longitudinalPlan/accels/0", "/carState/brakePressed", "/carState/gasPressed", "/carControl/enabled"}}},
+    {"engaged_accel_actuator", {Op::Accel,
+      {"/carControl/actuators/accel", "/carState/brakePressed", "/carState/gasPressed", "/carControl/enabled"}}},
+    {"engaged_accel_actual", {Op::Accel,
+      {"/carState/aEgo", "/carState/brakePressed", "/carState/gasPressed", "/carControl/enabled"}}},
+  };
+  auto it = formulas.find(name);
+  return it == formulas.end() ? nullptr : &it->second;
+}
+
+double evaluate(Op op, double time, const std::array<double, 5> &v, double &last_bad) {
+  const auto [x, a, b, c, d] = v;
+  switch (op) {
+    case Op::Distance: {
+      constexpr double rad = 3.14159265358979323846 / 180.0;
+      const double dy = std::sin((b - x) * rad / 2);
+      const double dx = std::sin((c - a) * rad / 2);
+      const double h = std::clamp(dy * dy + std::cos(x * rad) * std::cos(b * rad) * dx * dx, 0.0, 1.0);
+      return 2 * 6378137.0 * std::atan2(std::sqrt(h), std::sqrt(1 - h));
+    }
+    case Op::ActiveLateral:
+      if (c != 0 || d != 1) return 0;
+      [[fallthrough]];
+    case Op::Lateral: return x * (a * a) - b * 9.81;
+    case Op::Mph: return x * 2.23694;
+    case Op::Kmh: return x * 3.6;
+    case Op::Lag: return x + 0.2;
+    case Op::Zero: return 0;
+    case Op::RateLimited: return std::abs(x - a) > 0.001 || std::abs(b - c) > 0.05;
+    case Op::Accel:
+      if (a != 0 || b != 0 || c == 0) last_bad = time;
+      return time > last_bad + 5 ? x : 0;
+    case Op::Curvature:
+    case Op::Yaw:
+      if (a == 1 || b == 0) last_bad = time;
+      if (time <= last_bad + 5) return 0;
+      // Undefined yaw curvature at standstill must not produce an infinite chart value.
+      return op == Op::Yaw ? (c == 0 ? std::numeric_limits<double>::quiet_NaN() : x / c) : x;
+  }
+  return 0;
+}
+}  // namespace
+
+bool LogSeriesStore::matchesPreset(const std::string &name, const std::vector<std::string> &inputs) {
+  const auto *formula = formulaFor(name);
+  return formula && formula->inputs == inputs;
+}
+
+void LogSeriesStore::updatePreset(int index, const std::vector<int> &inputs) {
+  LogSeries &out = series_[index];
+  out.times.clear();
+  out.values.clear();
+  for (int id : inputs) {
+    if (series_[id].times.empty() || series_[id].text) return;
+  }
+  const Op op = formulaFor(out.path)->op;
+  const auto &ref = series_[inputs.front()];
+  std::array<size_t, 5> cursor{};
+  std::array<double, 5> values{};
+  double last_bad = -5;
+  for (size_t i = 0; i < ref.times.size(); ++i) {
+    const double time = ref.times[i];
+    values[0] = ref.values[i];
+    // Match JotPluggler's right-sided search and endpoint clamping.
+    for (size_t j = 1; j < inputs.size(); ++j) {
+      const auto &s = series_[inputs[j]];
+      auto &k = cursor[j];
+      while (k + 1 < s.times.size() && s.times[k + 1] <= time) ++k;
+      values[j] = s.values[k];
+    }
+    const double value = evaluate(op, time, values, last_bad);
+    if (!std::isfinite(value)) continue;
+    out.times.push_back(time);
+    out.values.push_back(value);
+  }
+  updateSignal(index);
+}
+
 std::vector<int> LogSeriesStore::merge(std::vector<LogSeries> &&batch) {
   std::vector<int> changed;
   changed.reserve(batch.size());
@@ -145,6 +261,14 @@ std::vector<int> LogSeriesStore::merge(std::vector<LogSeries> &&batch) {
 
     updateSignal(index);
     changed.push_back(index);
+  }
+  for (const auto &[index, inputs] : presets_) {
+    if (std::any_of(inputs.begin(), inputs.end(), [&](int id) {
+          return std::find(changed.begin(), changed.end(), id) != changed.end();
+        })) {
+      updatePreset(index, inputs);
+      changed.push_back(index);
+    }
   }
   for (auto &[index, t] : derived_) {
     if (std::find(changed.begin(), changed.end(), t.source) != changed.end()) {
@@ -196,6 +320,14 @@ int LogSeriesStore::ensure(const std::string &path) {
     sig.color = CabanaColor::fromHsv((hash % 360) / 360.0f, 0.5f, 0.85f);
     updateSignal(it->second);
 
+    if (const auto *preset = formulaFor(path)) {
+      const int index = it->second;
+      auto &inputs = presets_[index];
+      for (const auto &input : preset->inputs) inputs.push_back(ensure(input));
+      updatePreset(index, inputs);
+      return index;
+    }
+
     if (const size_t colon = path.find(':'); colon != std::string::npos) {
       Transform t;
       for (const std::string &part : utils::split(path.substr(colon + 1), ':')) {
@@ -240,6 +372,7 @@ void LogSeriesStore::updateSignal(int index) {
 }
 
 void LogSeriesStore::clear() {
+  presets_.clear();
   derived_.clear();
   series_.clear();
   signals_.clear();

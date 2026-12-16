@@ -22,6 +22,7 @@ public:
 
   std::vector<int> merge(std::vector<LogSeries> &&batch);
 
+  static bool matchesPreset(const std::string &name, const std::vector<std::string> &inputs);
   int find(const std::string &path) const;
   int ensure(const std::string &path);
   size_t size() const { return series_.size(); }
@@ -40,6 +41,8 @@ private:
   };
   void updateSignal(int index);
   void updateDerived(int index);
+  void updatePreset(int index, const std::vector<int> &inputs);
+  std::unordered_map<int, std::vector<int>> presets_;
 
   std::unordered_map<int, Transform> derived_;
 
