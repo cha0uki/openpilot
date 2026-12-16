@@ -330,7 +330,7 @@ static std::optional<CabanaColor> parseHexColor(const std::string &hex) {
   return CabanaColor((rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff);
 }
 
-bool ChartsWidget::loadLayout(const std::string &file, std::string *error) {
+bool ChartsWidget::loadLayout(const std::string &file, std::string *error, bool bundled) {
   std::string err;
   const json11::Json root = json11::Json::parse(util::read_file(file), err);
   if (!err.empty() || !root["tabs"].is_array() || root["tabs"].array_items().empty()) {
@@ -361,7 +361,14 @@ bool ChartsWidget::loadLayout(const std::string &file, std::string *error) {
       ChartView *chart = nullptr;
       for (const auto &curve : node["curves"].array_items()) {
         const std::string &name = curve["name"].string_value();
-        if (name.empty() || name[0] != '/' || !curve["custom_python"].is_null()) {
+        const auto &custom = curve["custom_python"];
+        bool supported = !name.empty() && name[0] == '/' && custom.is_null();
+        if (bundled && custom.is_object()) {
+          std::vector<std::string> inputs{custom["linked_source"].string_value()};
+          for (const auto &input : custom["additional_sources"].array_items()) inputs.push_back(input.string_value());
+          supported = LogSeriesStore::matchesPreset(name, inputs);
+        }
+        if (!supported) {
           ++skipped;
           continue;
         }
@@ -403,21 +410,31 @@ std::vector<std::string> ChartsWidget::serializeChartIds() const {
 }
 
 void ChartsWidget::restoreChartsFromIds(const std::vector<std::string> &chart_ids) {
+  // A layout can intentionally plot the same signal in multiple charts.
   for (const auto &chart_id : chart_ids) {
-    int index = 0;
+    ChartView *chart = nullptr;
     for (const auto &part : utils::split(chart_id, ',')) {
       const size_t sep = part.find('|');
       if (sep == std::string::npos) continue;
+      const std::string name = part.substr(sep + 1);
+      MessageId id;
+      const cabana::Signal *sig = nullptr;
       if (part.substr(0, sep) == "log") {
-        showLogSeries(part.substr(sep + 1), true, index++ > 0);
-        continue;
+        const int index = can->logSeries().ensure(name);
+        id = {.source = LOG_SOURCE, .address = (uint32_t)index};
+        sig = can->logSeries().signal(index);
+      } else {
+        auto parsed = MessageId::parse(part.substr(0, sep));
+        if (!parsed) continue;
+        id = *parsed;
+        if (auto *msg = dbc()->msg(id)) sig = msg->sig(name);
       }
-      MessageId msg_id = MessageId::fromString(part.substr(0, sep));
-      if (auto *msg = dbc()->msg(msg_id))
-        if (auto *sig = msg->sig(part.substr(sep + 1)))
-          showChart(msg_id, sig, true, index++ > 0);
+      if (!sig) continue;
+      if (!chart) chart = createChart();
+      chart->addSignal(id, sig);
     }
   }
+  updateState();
 }
 
 void ChartsWidget::setColumnCount(int n) {

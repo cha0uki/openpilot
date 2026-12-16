@@ -41,7 +41,7 @@ std::string LogSignalsWidget::whatsThis() const {
 
 bool LogSignalsWidget::listed(int series) const {
   const LogSeries &s = can->logSeries().series(series);
-  if (s.times.empty() || s.path.find(':') != std::string::npos) return false;
+  if (s.times.empty() || s.path.empty() || s.path.front() != '/' || s.path.find(':') != std::string::npos) return false;
   return show_deprecated_ || s.path.find("/deprecated/") == std::string::npos;
 }
 

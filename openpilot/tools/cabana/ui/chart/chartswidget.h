@@ -74,7 +74,7 @@ public:
   inline bool hasSignal(const MessageId &id, const cabana::Signal *sig) { return findChart(id, sig) != nullptr; }
   void showLogSeries(const std::string &path, bool show, bool merge);
   bool hasLogSeries(const std::string &path);
-  bool loadLayout(const std::string &file, std::string *error);
+  bool loadLayout(const std::string &file, std::string *error, bool bundled = false);
   std::vector<std::string> serializeChartIds() const;
   void restoreChartsFromIds(const std::vector<std::string> &chart_ids);
   std::string whatsThis() const;

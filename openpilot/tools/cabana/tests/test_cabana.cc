@@ -10,6 +10,8 @@
 #include <stdexcept>
 #include <thread>
 
+#include <capnp/serialize.h>
+
 #include "common/tests/native_test.h"
 #include "tools/cabana/dbc/dbcfile.h"
 #include "tools/cabana/core/heatmap.h"
@@ -442,6 +444,28 @@ static LogSeries makeSeries(const std::string &path, std::vector<double> times, 
   return LogSeries{.path = path, .times = std::move(times), .values = std::move(values)};
 }
 
+void test_layout_presets() {
+  LogSeriesStore store;
+  REQUIRE(LogSeriesStore::matchesPreset("carState.vEgo mph", {"/carState/vEgo"}));
+  REQUIRE(!LogSeriesStore::matchesPreset("carState.vEgo mph", {"/other"}));
+  REQUIRE(!LogSeriesStore::matchesPreset("unknown", {"/carState/vEgo"}));
+  const int i = store.ensure("engaged curvature yaw");
+  store.merge({LogSeries{.path = "/carControl/angularVelocity/2", .times = {1, 6, 7, 8}, .values = {1, 2, 3, 4}},
+               LogSeries{.path = "/carState/steeringPressed", .times = {1, 2}, .values = {1, 0}},
+               LogSeries{.path = "/carControl/enabled", .times = {1}, .values = {1}}});
+  REQUIRE(store.series(i).times.empty());
+  store.merge({LogSeries{.path = "/carState/vEgo", .times = {1, 8}, .values = {2, 0}}});
+  const std::vector<double> times{1, 6, 7};
+  const std::vector<double> expected{0, 0, 1.5};
+  REQUIRE(store.series(i).times == times);
+  REQUIRE(store.series(i).values == expected);
+  store.clear();
+  REQUIRE(store.size() == 0);
+  store.merge({LogSeries{.path = "/carState/vEgo", .times = {1}, .values = {10}}});
+  const int kmh = store.ensure("carState.vEgo kmh");
+  REQUIRE(store.series(kmh).values.at(0) == 36.0);
+}
+
 void test_log_series_store() {
   LogSeriesStore store;
   const int speed = store.ensure("/carState/vEgo");
@@ -486,6 +510,20 @@ void test_log_series_store() {
   REQUIRE(store.signal(net)->formatValue(2.0) == "none");
 }
 
+void test_plan_accel_extraction() {
+  capnp::MallocMessageBuilder message;
+  auto event = message.initRoot<cereal::Event>();
+  event.setLogMonoTime(1000000000);
+  auto accels = event.initLongitudinalPlan().initAccels(17);
+  accels.set(0, 1.25f);
+  auto words = capnp::messageToFlatArray(message);
+  LogSeriesStore store;
+  store.merge(LogSeriesStore::extract({Event(event.which(), event.getLogMonoTime(), words.asPtr())}, 0));
+  const int first = store.find("/longitudinalPlan/accels/0");
+  REQUIRE(first >= 0);
+  REQUIRE(store.series(first).values.at(0) == 1.25);
+}
+
 void test_log_series_extract() {
   LogReader log;
   REQUIRE(log.load(TEST_RLOG_URL));
@@ -503,6 +541,23 @@ void test_log_series_extract() {
   REQUIRE(s.times.front() >= 0 && s.times.back() < 70);
   REQUIRE(*std::max_element(s.values.begin(), s.values.end()) > 1.0);
 
+  const int kmh = store.ensure("carState.vEgo kmh");
+  const LogSeries &converted = store.series(kmh);
+  REQUIRE(converted.times == s.times);
+  REQUIRE(converted.values.size() == s.values.size());
+  for (size_t i = 0; i < s.values.size(); ++i) {
+    REQUIRE(converted.values[i] == s.values[i] * 3.6);
+  }
+
+  const int gps = store.find("/gpsLocationExternal/latitude");
+  REQUIRE(gps >= 0);
+  const int distance = store.ensure("haversine distance [m]");
+  REQUIRE(!store.series(distance).times.empty());
+  REQUIRE(store.series(distance).times == store.series(gps).times);
+  for (double meters : store.series(distance).values) {
+    REQUIRE(std::isfinite(meters) && meters >= 0);
+  }
+
   const int state = store.find("/controlsState/longControlState");
   REQUIRE(state >= 0 && store.series(state).times.size() > 1000);
   REQUIRE(store.signal(state)->formatValue(0) == "off");
@@ -513,7 +568,9 @@ void test_log_series_extract() {
 }
 
 void test_cabana_core() {
+  test_layout_presets();
   test_log_series_store();
+  test_plan_accel_extraction();
   test_log_series_extract();
   test_heatmap_counts();
   test_pixel_envelope();
